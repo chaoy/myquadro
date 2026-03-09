@@ -1,19 +1,24 @@
 import { useModelStore } from '../store/modelStore';
+import { usePanelToolStore } from '../store/panelToolStore';
 
 export function StatusBar() {
   const toolMode = useModelStore((s) => s.toolMode);
   const selectedId = useModelStore((s) => s.selectedId);
   const connectors = useModelStore((s) => s.model.connectors);
   const tubes = useModelStore((s) => s.model.tubes);
+  const activeYLevel = useModelStore((s) => s.activeYLevel);
+  const panelCorners = usePanelToolStore((s) => s.selectedCorners);
 
   const selectedConnector = selectedId ? connectors[selectedId] : null;
   const selectedTube = selectedId ? tubes[selectedId] : null;
 
   let statusText = '';
   if (toolMode === 'connector') {
-    statusText = 'Click on grid to place a connector. Adjacent connectors auto-connect with tubes.';
+    statusText = `Click on grid (Y=${activeYLevel}) to place a connector. Adjacent connectors auto-connect with tubes.`;
   } else if (toolMode === 'eraser') {
     statusText = 'Click on a connector or tube to remove it.';
+  } else if (toolMode === 'panel') {
+    statusText = `Click 4 coplanar connectors to create a panel. Selected: ${panelCorners.length}/4`;
   } else if (toolMode === 'select') {
     if (selectedConnector) {
       const pos = selectedConnector.position;
@@ -29,7 +34,7 @@ export function StatusBar() {
     <div style={styles.bar}>
       <span style={styles.mode}>{toolMode.toUpperCase()}</span>
       <span style={styles.text}>{statusText}</span>
-      <span style={styles.shortcuts}>V: Select | C: Connector | E: Eraser</span>
+      <span style={styles.shortcuts}>V: Select | C: Connector | P: Panel | E: Eraser | Ctrl+Z: Undo</span>
     </div>
   );
 }

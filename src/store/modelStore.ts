@@ -10,17 +10,35 @@ import type {
 } from '../model/types';
 import { createEmptyModel } from '../model/serialization';
 import { posKey, areAdjacent, connectorTypeFromCount } from '../utils/geometry';
+import { useUndoStore } from './undoStore';
+
+/** Deeply clone a model for undo snapshots */
+function cloneModel(m: QuadroModel): QuadroModel {
+  return JSON.parse(JSON.stringify(m));
+}
+
+/** Rebuild positionIndex from a model */
+function buildPositionIndex(model: QuadroModel): Record<string, string> {
+  const idx: Record<string, string> = {};
+  Object.values(model.connectors).forEach((c) => {
+    idx[posKey(c.position)] = c.id;
+  });
+  return idx;
+}
 
 interface ModelState {
   model: QuadroModel;
   toolMode: ToolMode;
   selectedId: string | null;
+  /** Active Y-level for building */
+  activeYLevel: number;
   /** Map from posKey -> connectorId for fast lookup */
   positionIndex: Record<string, string>;
 
   // Actions
   setToolMode: (mode: ToolMode) => void;
   setSelectedId: (id: string | null) => void;
+  setActiveYLevel: (y: number) => void;
   addConnector: (position: GridPosition) => string | null;
   removeConnector: (id: string) => void;
   addTube: (startId: string, endId: string) => string | null;
@@ -32,98 +50,20 @@ interface ModelState {
   loadModel: (model: QuadroModel) => void;
   newModel: () => void;
   updateConnectorTypes: () => void;
-  getPartsCounts: () => { connectors: Record<string, number>; tubes: number; panels: number };
+  getPartsCounts: () => { connectors: Record<string, number>; tubes: number; panels: number; screws: number };
+  undo: () => void;
+  redo: () => void;
 }
 
-export const useModelStore = create<ModelState>((set, get) => ({
-  model: createEmptyModel(),
-  toolMode: 'connector',
-  selectedId: null,
-  positionIndex: {},
-
-  setToolMode: (mode) => set({ toolMode: mode, selectedId: null }),
-  setSelectedId: (id) => set({ selectedId: id }),
-
-  addConnector: (position) => {
-    const state = get();
-    const key = posKey(position);
-
-    // Don't add if one already exists at this position
-    if (state.positionIndex[key]) return null;
-
-    const id = uuidv4();
-    const connector: Connector = {
-      id,
-      position,
-      type: '1-way',
-    };
-
-    set((s) => ({
-      model: {
-        ...s.model,
-        connectors: { ...s.model.connectors, [id]: connector },
-        metadata: { ...s.model.metadata, modifiedAt: new Date().toISOString() },
-      },
-      positionIndex: { ...s.positionIndex, [key]: id },
-    }));
-
-    // Auto-connect to adjacent connectors
-    const currentState = get();
-    Object.values(currentState.model.connectors).forEach((other) => {
-      if (other.id === id) return;
-      if (areAdjacent(position, other.position)) {
-        get().addTube(id, other.id);
-      }
-    });
-
-    get().updateConnectorTypes();
-    return id;
-  },
-
-  removeConnector: (id) => {
-    const state = get();
-    const connector = state.model.connectors[id];
-    if (!connector) return;
-
-    // Remove all connected tubes first
-    const connectedTubes = state.getConnectedTubes(id);
-    for (const tube of connectedTubes) {
-      get().removeTube(tube.id);
-    }
-
-    // Remove panels that reference this connector
-    const panelsToRemove = Object.values(get().model.panels).filter((p) =>
-      p.cornerConnectorIds.includes(id)
-    );
-    for (const p of panelsToRemove) {
-      get().removePanel(p.id);
-    }
-
-    const key = posKey(connector.position);
-    set((s) => {
-      const { [id]: _, ...restConnectors } = s.model.connectors;
-      const { [key]: __, ...restIndex } = s.positionIndex;
-      return {
-        model: {
-          ...s.model,
-          connectors: restConnectors,
-          metadata: { ...s.model.metadata, modifiedAt: new Date().toISOString() },
-        },
-        positionIndex: restIndex,
-        selectedId: s.selectedId === id ? null : s.selectedId,
-      };
-    });
-    get().updateConnectorTypes();
-  },
-
-  addTube: (startId, endId) => {
+export const useModelStore = create<ModelState>((set, get) => {
+  // Internal helpers that don't push undo snapshots
+  function addTubeInternal(startId: string, endId: string): string | null {
     const state = get();
     const start = state.model.connectors[startId];
     const end = state.model.connectors[endId];
     if (!start || !end) return null;
     if (!areAdjacent(start.position, end.position)) return null;
 
-    // Check if tube already exists
     const existing = Object.values(state.model.tubes).find(
       (t) =>
         (t.startConnectorId === startId && t.endConnectorId === endId) ||
@@ -132,12 +72,7 @@ export const useModelStore = create<ModelState>((set, get) => ({
     if (existing) return null;
 
     const id = uuidv4();
-    const tube: Tube = {
-      id,
-      startConnectorId: startId,
-      endConnectorId: endId,
-      length: 'standard',
-    };
+    const tube: Tube = { id, startConnectorId: startId, endConnectorId: endId, length: 'standard' };
 
     set((s) => ({
       model: {
@@ -146,92 +81,30 @@ export const useModelStore = create<ModelState>((set, get) => ({
         metadata: { ...s.model.metadata, modifiedAt: new Date().toISOString() },
       },
     }));
-
     return id;
-  },
+  }
 
-  removeTube: (id) => {
+  function removeTubeInternal(id: string) {
     set((s) => {
       const { [id]: _, ...restTubes } = s.model.tubes;
       return {
-        model: {
-          ...s.model,
-          tubes: restTubes,
-          metadata: { ...s.model.metadata, modifiedAt: new Date().toISOString() },
-        },
+        model: { ...s.model, tubes: restTubes, metadata: { ...s.model.metadata, modifiedAt: new Date().toISOString() } },
         selectedId: s.selectedId === id ? null : s.selectedId,
       };
     });
-    get().updateConnectorTypes();
-  },
+  }
 
-  addPanel: (cornerIds, plane) => {
-    const state = get();
-    if (!cornerIds.every((cid) => state.model.connectors[cid])) return null;
-
-    const id = uuidv4();
-    const panel: Panel = {
-      id,
-      cornerConnectorIds: cornerIds,
-      plane,
-    };
-
-    set((s) => ({
-      model: {
-        ...s.model,
-        panels: { ...s.model.panels, [id]: panel },
-        metadata: { ...s.model.metadata, modifiedAt: new Date().toISOString() },
-      },
-    }));
-
-    return id;
-  },
-
-  removePanel: (id) => {
+  function removePanelInternal(id: string) {
     set((s) => {
       const { [id]: _, ...restPanels } = s.model.panels;
       return {
-        model: {
-          ...s.model,
-          panels: restPanels,
-          metadata: { ...s.model.metadata, modifiedAt: new Date().toISOString() },
-        },
+        model: { ...s.model, panels: restPanels, metadata: { ...s.model.metadata, modifiedAt: new Date().toISOString() } },
         selectedId: s.selectedId === id ? null : s.selectedId,
       };
     });
-  },
+  }
 
-  getConnectorAt: (pos) => {
-    const state = get();
-    const id = state.positionIndex[posKey(pos)];
-    return id ? state.model.connectors[id] : undefined;
-  },
-
-  getConnectedTubes: (connectorId) => {
-    const state = get();
-    return Object.values(state.model.tubes).filter(
-      (t) => t.startConnectorId === connectorId || t.endConnectorId === connectorId
-    );
-  },
-
-  loadModel: (model) => {
-    const positionIndex: Record<string, string> = {};
-    Object.values(model.connectors).forEach((c) => {
-      positionIndex[posKey(c.position)] = c.id;
-    });
-    set({ model, positionIndex, selectedId: null });
-  },
-
-  newModel: () => {
-    set({
-      model: createEmptyModel(),
-      positionIndex: {},
-      selectedId: null,
-      toolMode: 'connector',
-    });
-  },
-
-  updateConnectorTypes: () => {
+  function updateConnectorTypesInternal() {
     set((s) => {
       const connectors = { ...s.model.connectors };
       let changed = false;
@@ -248,18 +121,186 @@ export const useModelStore = create<ModelState>((set, get) => ({
       if (!changed) return s;
       return { model: { ...s.model, connectors } };
     });
-  },
+  }
 
-  getPartsCounts: () => {
-    const state = get();
-    const connectors: Record<string, number> = {};
-    Object.values(state.model.connectors).forEach((c) => {
-      connectors[c.type] = (connectors[c.type] || 0) + 1;
-    });
-    return {
-      connectors,
-      tubes: Object.keys(state.model.tubes).length,
-      panels: Object.keys(state.model.panels).length,
-    };
-  },
-}));
+  return {
+    model: createEmptyModel(),
+    toolMode: 'connector',
+    selectedId: null,
+    activeYLevel: 0,
+    positionIndex: {},
+
+    setToolMode: (mode) => set({ toolMode: mode, selectedId: null }),
+    setSelectedId: (id) => set({ selectedId: id }),
+    setActiveYLevel: (y) => set({ activeYLevel: y }),
+
+    addConnector: (position) => {
+      const state = get();
+      const key = posKey(position);
+      if (state.positionIndex[key]) return null;
+
+      useUndoStore.getState().pushSnapshot(cloneModel(state.model));
+
+      const id = uuidv4();
+      const connector: Connector = { id, position, type: '1-way' };
+
+      set((s) => ({
+        model: {
+          ...s.model,
+          connectors: { ...s.model.connectors, [id]: connector },
+          metadata: { ...s.model.metadata, modifiedAt: new Date().toISOString() },
+        },
+        positionIndex: { ...s.positionIndex, [key]: id },
+      }));
+
+      // Auto-connect to adjacent connectors
+      Object.values(get().model.connectors).forEach((other) => {
+        if (other.id === id) return;
+        if (areAdjacent(position, other.position)) {
+          addTubeInternal(id, other.id);
+        }
+      });
+
+      updateConnectorTypesInternal();
+      return id;
+    },
+
+    removeConnector: (id) => {
+      const state = get();
+      const connector = state.model.connectors[id];
+      if (!connector) return;
+
+      useUndoStore.getState().pushSnapshot(cloneModel(state.model));
+
+      const connectedTubes = state.getConnectedTubes(id);
+      for (const tube of connectedTubes) {
+        removeTubeInternal(tube.id);
+      }
+
+      const panelsToRemove = Object.values(get().model.panels).filter((p) =>
+        p.cornerConnectorIds.includes(id)
+      );
+      for (const p of panelsToRemove) {
+        removePanelInternal(p.id);
+      }
+
+      const key = posKey(connector.position);
+      set((s) => {
+        const { [id]: _, ...restConnectors } = s.model.connectors;
+        const { [key]: __, ...restIndex } = s.positionIndex;
+        return {
+          model: {
+            ...s.model,
+            connectors: restConnectors,
+            metadata: { ...s.model.metadata, modifiedAt: new Date().toISOString() },
+          },
+          positionIndex: restIndex,
+          selectedId: s.selectedId === id ? null : s.selectedId,
+        };
+      });
+      updateConnectorTypesInternal();
+    },
+
+    addTube: (startId, endId) => {
+      useUndoStore.getState().pushSnapshot(cloneModel(get().model));
+      const result = addTubeInternal(startId, endId);
+      if (result) updateConnectorTypesInternal();
+      return result;
+    },
+
+    removeTube: (id) => {
+      useUndoStore.getState().pushSnapshot(cloneModel(get().model));
+      removeTubeInternal(id);
+      updateConnectorTypesInternal();
+    },
+
+    addPanel: (cornerIds, plane) => {
+      const state = get();
+      if (!cornerIds.every((cid) => state.model.connectors[cid])) return null;
+
+      useUndoStore.getState().pushSnapshot(cloneModel(state.model));
+
+      const id = uuidv4();
+      const panel: Panel = { id, cornerConnectorIds: cornerIds, plane };
+
+      set((s) => ({
+        model: {
+          ...s.model,
+          panels: { ...s.model.panels, [id]: panel },
+          metadata: { ...s.model.metadata, modifiedAt: new Date().toISOString() },
+        },
+      }));
+
+      return id;
+    },
+
+    removePanel: (id) => {
+      useUndoStore.getState().pushSnapshot(cloneModel(get().model));
+      removePanelInternal(id);
+    },
+
+    getConnectorAt: (pos) => {
+      const id = get().positionIndex[posKey(pos)];
+      return id ? get().model.connectors[id] : undefined;
+    },
+
+    getConnectedTubes: (connectorId) => {
+      return Object.values(get().model.tubes).filter(
+        (t) => t.startConnectorId === connectorId || t.endConnectorId === connectorId
+      );
+    },
+
+    loadModel: (model) => {
+      useUndoStore.getState().clear();
+      set({ model, positionIndex: buildPositionIndex(model), selectedId: null });
+    },
+
+    newModel: () => {
+      useUndoStore.getState().clear();
+      set({
+        model: createEmptyModel(),
+        positionIndex: {},
+        selectedId: null,
+        toolMode: 'connector',
+        activeYLevel: 0,
+      });
+    },
+
+    updateConnectorTypes: updateConnectorTypesInternal,
+
+    getPartsCounts: () => {
+      const state = get();
+      const connectors: Record<string, number> = {};
+      Object.values(state.model.connectors).forEach((c) => {
+        connectors[c.type] = (connectors[c.type] || 0) + 1;
+      });
+      const panelCount = Object.keys(state.model.panels).length;
+      return {
+        connectors,
+        tubes: Object.keys(state.model.tubes).length,
+        panels: panelCount,
+        screws: panelCount * 4,
+      };
+    },
+
+    undo: () => {
+      const currentModel = get().model;
+      const previous = useUndoStore.getState().undo();
+      if (!previous) return;
+      useUndoStore.setState((s) => ({
+        future: [...s.future, cloneModel(currentModel)],
+      }));
+      set({ model: previous, positionIndex: buildPositionIndex(previous), selectedId: null });
+    },
+
+    redo: () => {
+      const currentModel = get().model;
+      const next = useUndoStore.getState().redo();
+      if (!next) return;
+      useUndoStore.setState((s) => ({
+        past: [...s.past, cloneModel(currentModel)],
+      }));
+      set({ model: next, positionIndex: buildPositionIndex(next), selectedId: null });
+    },
+  };
+});

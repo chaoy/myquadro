@@ -1,11 +1,12 @@
 import { Canvas } from '@react-three/fiber';
-import { OrbitControls, Environment } from '@react-three/drei';
+import { OrbitControls, GizmoHelper, GizmoViewport } from '@react-three/drei';
 import { useModelStore } from '../store/modelStore';
 import { ConnectorMesh } from './ConnectorMesh';
 import { TubeMesh } from './TubeMesh';
 import { PanelMesh } from './PanelMesh';
 import { Grid3D } from './Grid3D';
 import { BuildPlanes } from './BuildPlanes';
+import { AxisLabels } from './AxisLabels';
 
 function Scene() {
   const connectors = useModelStore((s) => s.model.connectors);
@@ -29,9 +30,15 @@ function Scene() {
         maxDistance={30}
       />
 
+      {/* Axis gizmo in corner */}
+      <GizmoHelper alignment="bottom-left" margin={[60, 60]}>
+        <GizmoViewport labelColor="white" axisHeadScale={0.8} />
+      </GizmoHelper>
+
       {/* Grid and interaction planes */}
       <Grid3D />
       <BuildPlanes />
+      <AxisLabels />
 
       {/* Render all connectors */}
       {Object.values(connectors).map((connector) => (
@@ -72,6 +79,7 @@ export function Viewport() {
           near: 0.1,
           far: 100,
         }}
+        gl={{ preserveDrawingBuffer: true }}
         style={{ background: '#1a1a2e' }}
       >
         <Scene />

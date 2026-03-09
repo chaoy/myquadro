@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from 'react';
+import { useCallback, useState } from 'react';
 import type { ThreeEvent } from '@react-three/fiber';
 import * as THREE from 'three';
 import { useModelStore } from '../store/modelStore';
@@ -8,33 +8,22 @@ import { CONNECTOR_RADIUS } from '../model/parts';
 const GRID_SIZE = 10;
 
 /**
- * Provides invisible click planes at each Y level where connectors exist,
- * plus the ground plane (y=0), so users can place connectors above ground level.
+ * Provides an interactive build plane at the active Y-level.
+ * Shows a semi-transparent grid at the active level and ghost preview for connector placement.
  */
 export function BuildPlanes() {
-  const connectors = useModelStore((s) => s.model.connectors);
   const addConnector = useModelStore((s) => s.addConnector);
   const toolMode = useModelStore((s) => s.toolMode);
   const positionIndex = useModelStore((s) => s.positionIndex);
+  const activeYLevel = useModelStore((s) => s.activeYLevel);
   const [ghostPos, setGhostPos] = useState<THREE.Vector3 | null>(null);
 
-  // Collect unique Y levels where we have connectors, plus neighbors
-  const yLevels = useMemo(() => {
-    const levels = new Set<number>();
-    levels.add(0); // Always have ground plane
-    Object.values(connectors).forEach((c) => {
-      levels.add(c.position.y);
-      levels.add(c.position.y + 1); // Allow building one level up
-    });
-    return Array.from(levels).sort((a, b) => a - b);
-  }, [connectors]);
-
   const handleClick = useCallback(
-    (e: ThreeEvent<MouseEvent>, yLevel: number) => {
+    (e: ThreeEvent<MouseEvent>) => {
       if (toolMode !== 'connector') return;
       e.stopPropagation();
       const point = e.point;
-      const gridPos = snapToGrid({ x: point.x, y: yLevel, z: point.z });
+      const gridPos = snapToGrid({ x: point.x, y: activeYLevel, z: point.z });
       if (
         Math.abs(gridPos.x) > GRID_SIZE / 2 ||
         Math.abs(gridPos.z) > GRID_SIZE / 2
@@ -43,17 +32,17 @@ export function BuildPlanes() {
       }
       addConnector(gridPos);
     },
-    [addConnector, toolMode]
+    [addConnector, toolMode, activeYLevel]
   );
 
   const handlePointerMove = useCallback(
-    (e: ThreeEvent<PointerEvent>, yLevel: number) => {
+    (e: ThreeEvent<PointerEvent>) => {
       if (toolMode !== 'connector') {
         setGhostPos(null);
         return;
       }
       const point = e.point;
-      const gridPos = snapToGrid({ x: point.x, y: yLevel, z: point.z });
+      const gridPos = snapToGrid({ x: point.x, y: activeYLevel, z: point.z });
       if (
         Math.abs(gridPos.x) > GRID_SIZE / 2 ||
         Math.abs(gridPos.z) > GRID_SIZE / 2 ||
@@ -64,7 +53,7 @@ export function BuildPlanes() {
       }
       setGhostPos(new THREE.Vector3(gridPos.x, gridPos.y, gridPos.z));
     },
-    [toolMode, positionIndex]
+    [toolMode, positionIndex, activeYLevel]
   );
 
   const handlePointerOut = useCallback(() => {
@@ -73,26 +62,40 @@ export function BuildPlanes() {
 
   return (
     <>
-      {yLevels.map((y) => (
-        <mesh
-          key={`plane-${y}`}
-          rotation={[-Math.PI / 2, 0, 0]}
-          position={[0, y, 0]}
-          onClick={(e) => handleClick(e, y)}
-          onPointerMove={(e) => handlePointerMove(e, y)}
-          onPointerOut={handlePointerOut}
-          visible={false}
-        >
-          <planeGeometry args={[GRID_SIZE, GRID_SIZE]} />
-          <meshBasicMaterial transparent opacity={0} side={THREE.DoubleSide} />
-        </mesh>
-      ))}
+      {/* Active build plane - visible when above ground */}
+      {activeYLevel > 0 && (
+        <gridHelper
+          args={[GRID_SIZE, GRID_SIZE, '#334466', '#223344']}
+          position={[0, activeYLevel, 0]}
+        />
+      )}
+
+      {/* Invisible click plane at active Y level */}
+      <mesh
+        rotation={[-Math.PI / 2, 0, 0]}
+        position={[0, activeYLevel, 0]}
+        onClick={handleClick}
+        onPointerMove={handlePointerMove}
+        onPointerOut={handlePointerOut}
+        visible={false}
+      >
+        <planeGeometry args={[GRID_SIZE, GRID_SIZE]} />
+        <meshBasicMaterial transparent opacity={0} side={THREE.DoubleSide} />
+      </mesh>
 
       {/* Ghost preview sphere */}
       {ghostPos && (
         <mesh position={ghostPos}>
           <sphereGeometry args={[CONNECTOR_RADIUS, 16, 16]} />
           <meshStandardMaterial color="#2196F3" transparent opacity={0.4} />
+        </mesh>
+      )}
+
+      {/* Y-level indicator line */}
+      {activeYLevel > 0 && (
+        <mesh position={[-(GRID_SIZE / 2) - 0.3, activeYLevel / 2, -(GRID_SIZE / 2) - 0.3]}>
+          <boxGeometry args={[0.05, activeYLevel, 0.05]} />
+          <meshStandardMaterial color="#4FC3F7" transparent opacity={0.6} />
         </mesh>
       )}
     </>

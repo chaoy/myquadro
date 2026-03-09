@@ -67,9 +67,19 @@ export function PartsList() {
           </div>
         )}
 
+        {panelCount > 0 && (
+          <div style={styles.row}>
+            <span style={styles.partColor}>
+              <span style={{ ...styles.dot, background: '#999' }} />
+            </span>
+            <span style={styles.name}>Screw</span>
+            <span style={styles.count}>{panelCount * 4}</span>
+          </div>
+        )}
+
         <div style={styles.total}>
           <span>Total Parts</span>
-          <span>{totalParts}</span>
+          <span>{totalParts + (panelCount > 0 ? panelCount * 4 : 0)}</span>
         </div>
       </div>
     </div>
